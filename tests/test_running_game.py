@@ -96,6 +96,13 @@ def test_game_that_exits_is_reported(project):
         play({"type": "wait", "duration": 1})
 
 
+def test_game_closes_with_the_server(project):
+    server.run_project(str(project))
+    play({"type": "wait"})
+    server._bridge.close()
+    server._process.wait(timeout=10)
+
+
 @needs_display
 @pytest.mark.parametrize("mode, max_width", [
     ("disabled", 0), ("canvas_items", 0), ("canvas_items", 250), ("viewport", 0),

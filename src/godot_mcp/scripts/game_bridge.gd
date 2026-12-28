@@ -79,6 +79,9 @@ func _poll(delta: float) -> void:
             pass
         _:
             _peer = null
+            if _greeted:
+                # The server is gone, so nothing else would ever stop this game.
+                quit()
             return
     if not _greeted:
         _greeted = true

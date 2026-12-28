@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import secrets
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 from typing import Callable, Optional
@@ -107,3 +111,35 @@ class GameBridge:
         if not isinstance(message, dict):
             raise ValueError("expected a JSON object")
         return message
+
+
+def needs_virtual_display() -> bool:
+    return sys.platform.startswith("linux") and not (
+        os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    )
+
+
+def start_virtual_display() -> tuple[subprocess.Popen, str]:
+    """Start Xvfb on a free display, returning it and the display name."""
+    exe = shutil.which("Xvfb")
+    if not exe:
+        raise ValueError(
+            "This machine has no display. Install Xvfb (package 'xvfb') so the game "
+            "has one to draw on, or use headless=True."
+        )
+    read_fd, write_fd = os.pipe()
+    try:
+        process = subprocess.Popen(
+            [exe, "-displayfd", str(write_fd), "-screen", "0", "1920x1080x24", "-terminate"],
+            pass_fds=[write_fd],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    finally:
+        os.close(write_fd)
+    with os.fdopen(read_fd) as pipe:
+        number = pipe.readline().strip()
+    if not number:
+        raise RuntimeError("Xvfb could not start a virtual display.")
+    return process, f":{number}"

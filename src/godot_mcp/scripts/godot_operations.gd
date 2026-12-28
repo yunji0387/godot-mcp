@@ -7,6 +7,14 @@ var opened_root: Node
 # Not _init: autoload singletons don't exist yet there, so any script that uses one
 # would fail to compile and be dropped from the scene when it is saved.
 func _initialize() -> void:
+    run_operation()
+    if opened_root != null:
+        opened_root.free()
+    # Freed before they enter the tree, so that the game's own code doesn't start.
+    for autoload in root.get_children():
+        autoload.free()
+
+func run_operation() -> void:
     var args := OS.get_cmdline_args()
     var script_index := args.find("--script")
     if script_index < 0 or args.size() <= script_index + 3:
@@ -30,12 +38,10 @@ func _initialize() -> void:
         "get_uid": ok = get_uid(parsed)
         "resave_resources": ok = resave_resources(parsed)
         _: printerr("Unknown operation: " + operation)
-    if opened_root != null:
-        opened_root.free()
     quit(0 if ok else 1)
 
 func resource_path(value: String) -> String:
-    return value if value.begins_with("res://") else "res://" + value
+    return value if value.begins_with("res://") or value.begins_with("uid://") else "res://" + value
 
 func create_scene(params: Dictionary) -> bool:
     var path := resource_path(params["scenePath"])
@@ -57,32 +63,34 @@ func create_scene(params: Dictionary) -> bool:
     return true
 
 func load_scene_root(path: String):
-    var scene = load(resource_path(path))
+    var scene_path := resource_path(path)
+    var broken := broken_dependency(scene_path)
+    if broken != "":
+        printerr("%s uses %s, which does not load, so saving would remove it. Fix that first, or import the project if it is new." % [path, broken])
+        return null
+    var scene = load(scene_path)
     if scene == null:
         printerr("Failed to load scene: " + path)
         return null
     # The edit state keeps inherited scenes and instance overrides intact on save.
-    var root_node = scene.instantiate(PackedScene.GEN_EDIT_STATE_MAIN)
-    if root_node == null:
+    opened_root = scene.instantiate(PackedScene.GEN_EDIT_STATE_MAIN)
+    if opened_root == null:
         printerr("Failed to instantiate scene: " + path)
-        return null
-    var broken := broken_script(scene)
-    if broken != "":
-        printerr("Script %s did not load, so saving %s would remove it. Fix the script first." % [broken, path])
-        root_node.free()
-        return null
-    opened_root = root_node
-    return root_node
+    return opened_root
 
-## Returns the path of a script that the scene uses but that failed to load.
-func broken_script(scene: PackedScene) -> String:
-    for dependency in ResourceLoader.get_dependencies(scene.resource_path):
-        # Either a plain path, or "uid::type::path".
-        var path := dependency.get_slice("::", dependency.get_slice_count("::") - 1)
-        if path.get_extension() in ["gd", "cs"]:
-            var script = load(path)
-            if script == null or not script.can_instantiate():
-                return path
+## Returns the path of a resource that the scene uses but that doesn't load.
+## Saving a scene drops every such reference.
+func broken_dependency(scene_path: String) -> String:
+    for dependency in ResourceLoader.get_dependencies(scene_path):
+        # Either a plain path, or "uid::type::path" where the path may be outdated.
+        var parts := dependency.split("::")
+        var path := parts[-1]
+        var uid := ResourceUID.text_to_id(parts[0])
+        if ResourceUID.has_id(uid):
+            path = ResourceUID.get_id_path(uid)
+        var resource = load(path)
+        if resource == null or (resource is Script and not resource.can_instantiate()):
+            return path
     return ""
 
 func find_node(root: Node, path: String) -> Node:
@@ -137,30 +145,41 @@ func set_properties(node: Node, properties: Dictionary):
         names.erase("script")
         names.push_front("script")
     for property: String in names:
-        # "mesh:size" reaches into the node's mesh resource.
+        # "mesh:size" reaches into the node's mesh resource, "position:y" into a value.
         var parts := property.split(":")
         var target: Object = node
-        for part in parts.slice(0, -1):
-            var next = target.get(part)
-            if not next is Resource:
-                printerr("%s has no resource in '%s'" % [target.get_class(), part])
-                return null
+        while parts.size() > 1 and target.get(parts[0]) is Resource:
+            var part := parts[0]
+            var next: Resource = target.get(part)
             if not next.resource_path.is_empty() and not next.resource_path.contains("::"):
                 printerr("'%s' is the separate file %s, which saving this scene would not change" % [part, next.resource_path])
                 return null
             target = next
-        var last := parts[-1]
-        var info := property_info(target, last)
+            parts.remove_at(0)
+        var info := property_info(target, parts[0])
         if info.is_empty():
-            printerr("%s has no property '%s'" % [target.get_class(), last])
+            printerr("%s has no property '%s'" % [target.get_class(), parts[0]])
             return null
+        if target is Node and parts[0].begins_with("global_"):
+            printerr("%s needs a running scene; set the local property instead" % property)
+            return null
+        var key := NodePath(":".join(parts))
+        var before = target.get_indexed(key)
+        if parts.size() > 1:
+            if before == null:
+                printerr("%s: there is no such value inside '%s'" % [property, parts[0]])
+                return null
+            info = {"type": typeof(before), "hint": PROPERTY_HINT_NONE, "hint_string": ""}
         var converted := convert_value(properties[property], info)
         if converted.has("error"):
             printerr("%s: %s" % [property, converted["error"]])
             return null
-        var before = target.get(last)
-        target.set(last, converted["value"])
-        changes[property] = {"from": describe(before), "to": describe(target.get(last))}
+        target.set_indexed(key, converted["value"])
+        var after = target.get_indexed(key)
+        if converted["value"] is Object and after != converted["value"]:
+            printerr("%s did not accept %s" % [property, properties[property]])
+            return null
+        changes[property] = {"from": describe(before), "to": describe(after)}
     return changes
 
 func property_info(target: Object, property: String) -> Dictionary:
@@ -172,6 +191,8 @@ func property_info(target: Object, property: String) -> Dictionary:
 func describe(value) -> String:
     if value is Resource:
         return value.resource_path if value.resource_path != "" else "<%s>" % value.get_class()
+    if value is Node:
+        return str(opened_root.get_path_to(value))
     return "<%s>" % value.get_class() if value is Object else var_to_str(value)
 
 ## Converts a JSON value to the type a property needs.
@@ -184,6 +205,9 @@ func convert_value(value, info: Dictionary) -> Dictionary:
             return {"value": null}
         if not value is String:
             return failure
+        if info["hint"] == PROPERTY_HINT_NODE_TYPE:
+            var other := find_node(opened_root, value)
+            return {"value": other} if other != null else {"error": "node not found: " + value}
         var path := resource_path(value)
         var resource = load(path) if ResourceLoader.exists(path) else null
         if resource == null:
@@ -291,6 +315,10 @@ func resave_resources(params: Dictionary) -> bool:
     var root := resource_path(params.get("projectPath", ""))
     var scenes := find_files(root, ".tscn")
     for path in scenes:
+        var broken := broken_dependency(path)
+        if broken != "":
+            print("Skipped %s: it uses %s, which does not load" % [path, broken])
+            continue
         var scene = load(path)
         if scene != null:
             ResourceSaver.save(scene, path)

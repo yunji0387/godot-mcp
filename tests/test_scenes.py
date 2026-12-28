@@ -45,6 +45,16 @@ def test_saving_keeps_scripts_that_use_autoloads_and_instances(project):
     assert "Body" not in text
 
 
+def test_edit_one_part_of_a_value(project):
+    edit(project, "Enemy", {"position:y": 5})
+    assert "position = Vector2(50, 5)" in scene_text(project)
+
+
+def test_edit_node_reference(project):
+    assert edit(project, "root", {"target": "Enemy"})["target"]["to"] == "Enemy"
+    assert 'target = NodePath("Enemy")' in scene_text(project)
+
+
 @pytest.mark.parametrize("node, properties, reason", [
     ("Enemy", {"position": [1, 2, 3]}, "cannot use"),
     ("Enemy", {"visible": False, "colour": "red"}, "no property 'colour'"),
@@ -52,6 +62,9 @@ def test_saving_keeps_scripts_that_use_autoloads_and_instances(project):
     ("Shape", {"shape": "res://enemy.tscn"}, "not a Shape2D"),
     ("Shape", {"shape": "res://missing.tres"}, "could not load"),
     ("Enemy/Body", {"visible": False}, "edit it there"),
+    ("Enemy", {"position:w": 1}, "no such value"),
+    ("Enemy", {"global_position": [1, 2]}, "local property"),
+    ("root", {"target": "Button"}, "did not accept"),
     ("Missing", {"visible": False}, "Node not found"),
 ])
 def test_rejected_edit_changes_nothing(project, node, properties, reason):
@@ -64,9 +77,24 @@ def test_rejected_edit_changes_nothing(project, node, properties, reason):
 def test_scene_with_a_broken_script_is_not_saved(project):
     (project / "main.gd").write_text("extends Node2D\nfunc broken(:\n", encoding="utf-8")
     before = scene_text(project)
-    with pytest.raises(RuntimeError, match="Fix the script first"):
+    with pytest.raises(RuntimeError, match="main.gd, which does not load"):
         edit(project, "Button", {"text": "Start"})
     assert scene_text(project) == before
+
+
+def test_missing_resources_are_not_dropped(project):
+    (project / "enemy.tscn").write_text(
+        '[gd_scene format=3]\n[ext_resource type="Texture2D" path="res://gone.png" id="1"]\n'
+        '[node name="Enemy" type="Sprite2D"]\ntexture = ExtResource("1")\n', encoding="utf-8")
+    before = (project / "enemy.tscn").read_text(encoding="utf-8")
+    with pytest.raises(RuntimeError, match="gone.png, which does not load"):
+        edit(project, "root", {"visible": False}, scene="enemy.tscn")
+    assert "Skipped res://enemy.tscn" in server.update_project_uids(str(project))
+    assert (project / "enemy.tscn").read_text(encoding="utf-8") == before
+
+
+def test_editing_does_not_start_the_game(project):
+    assert "autoload started" not in server.save_scene(str(project), "main.tscn")
 
 
 def test_add_node_converts_properties(project):

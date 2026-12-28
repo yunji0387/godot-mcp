@@ -165,8 +165,8 @@ script (`scripts/game_bridge.gd`) as the main loop, which connects back to this
 server on localhost and opens your scene. Projects that set their own
 `main_loop_type` run without it, and `bridge=False` turns it off.
 
-On a Linux machine without a display, start the server under `xvfb-run -a` to
-take screenshots.
+The game closes when the server does. On a Linux machine without a display, the
+game opens on a virtual one, which needs Xvfb (package `xvfb`).
 
 ## Tests
 
@@ -174,7 +174,7 @@ take screenshots.
 uv run pytest
 ```
 
-Tests that need Godot or a display are skipped when there is none.
+Tests that need Godot, or a display or Xvfb, are skipped when there is none.
 
 ## Notes
 

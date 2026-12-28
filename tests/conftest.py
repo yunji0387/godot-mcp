@@ -1,15 +1,14 @@
-import os
-import sys
+import shutil
 
 import pytest
 
 from godot_mcp import server
+from godot_mcp.bridge import needs_virtual_display
 
 needs_godot = pytest.mark.skipif(
     server.find_godot_executable() is None, reason="Godot executable not found")
 needs_display = pytest.mark.skipif(
-    sys.platform == "linux" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")),
-    reason="needs a display; run under xvfb-run")
+    needs_virtual_display() and not shutil.which("Xvfb"), reason="needs a display or Xvfb")
 
 PROJECT = """config_version=5
 
@@ -37,12 +36,16 @@ jump={
 
 GLOBALS = """extends Node
 var speed := 5.0
+
+func _ready() -> void:
+    print("autoload started")
 """
 
 # Uses the autoload, so it only compiles once autoloads are available.
 MAIN = """extends Node2D
 
 @export var lives := 3
+@export var target: Node2D
 
 func _ready() -> void:
     print("ready speed=", Globals.speed)

@@ -19,7 +19,7 @@ from typing import Annotated, Literal, Optional
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import BaseModel, Field, model_validator
 
-from godot_mcp.bridge import GameBridge
+from godot_mcp.bridge import GameBridge, needs_virtual_display, start_virtual_display
 
 mcp = FastMCP("godot-mcp")
 
@@ -60,6 +60,7 @@ _process: Optional[subprocess.Popen] = None
 _output_lines: list[str] = []
 _output_thread: Optional[threading.Thread] = None
 _bridge: Optional[GameBridge] = None
+_display: Optional[subprocess.Popen] = None
 
 
 def _pump_output(pipe) -> None:
@@ -121,6 +122,7 @@ def _run_operation(operation: str, project_path: str, params: dict) -> str:
             operation,
             json.dumps(params),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=60,
@@ -192,7 +194,11 @@ def launch_editor(project_path: str) -> str:
     root = _resolve_project_dir(project_path)
     if not exe:
         raise ValueError("Godot executable not found. Set GODOT_MCP_GODOT_PATH or GODOT_PATH.")
-    subprocess.Popen([exe, "-e", "--path", str(root)])
+    # The server's own stdin and stdout carry the MCP protocol.
+    subprocess.Popen(
+        [exe, "-e", "--path", str(root)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
     return f"Godot editor launched for project {root}"
 
 
@@ -261,9 +267,10 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
     Use get_debug_output to read captured stdout/stderr.
 
     Set headless=False to open a window, which take_screenshot needs. send_input works
-    either way. bridge=False starts the game exactly as Godot would, without those two tools.
+    either way. On Linux without a display, the window opens on a virtual one (Xvfb).
+    bridge=False starts the game exactly as Godot would, without those two tools.
     """
-    global _process, _output_thread, _bridge
+    global _process, _output_thread, _bridge, _display
     exe = find_godot_executable()
     if not exe:
         raise ValueError(
@@ -288,6 +295,9 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
         note = (" The project sets its own main_loop_type, so take_screenshot and "
                 "send_input are not available.")
     env = os.environ.copy()
+    _close_display()
+    if not headless and needs_virtual_display():
+        _display, env["DISPLAY"] = start_virtual_display()
     new_bridge = None
     if bridge:
         new_bridge = GameBridge()
@@ -302,6 +312,7 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
     try:
         proc = subprocess.Popen(
             args,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -311,6 +322,7 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
     except OSError:
         if new_bridge:
             new_bridge.close()
+        _close_display()
         raise
     with _process_lock:
         _process = proc
@@ -321,6 +333,14 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
     thread.start()
     _output_thread = thread
     return f"Started Godot (pid={proc.pid}) for project {root}.{note}"
+
+
+def _close_display() -> None:
+    global _display
+    if _display is not None:
+        _display.terminate()
+        _display.wait()
+        _display = None
 
 
 def _uses_custom_main_loop(root: Path) -> bool:
@@ -433,12 +453,14 @@ def stop_project() -> str:
     if old_bridge:
         old_bridge.close()
     if proc is None or proc.poll() is not None:
+        _close_display()
         return "No running project."
     proc.terminate()
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
+    _close_display()
     return f"Stopped process (pid={proc.pid})"
 
 
@@ -486,8 +508,9 @@ def edit_node(project_path: str, scene_path: str, node_path: str, properties: di
     node_path is relative to the scene's root node, e.g. "Player/Camera3D"; "root" is the
     root itself. Values are converted to each property's type: [1, 2, 3] for a Vector3,
     "#ff8800" for a Color, "res://icon.svg" for a resource, or Godot's own notation such as
-    "Transform3D(...)". "mesh:size" changes a resource stored inside the scene. If any
-    property can't be set, nothing is saved. Returns the old and new values.
+    "Transform3D(...)". For an exported node reference, give that node's path like node_path.
+    "position:y" changes one part of a value, and "mesh:size" a resource stored inside the
+    scene. If any property can't be set, nothing is saved. Returns the old and new values.
     """
     root = _resolve_project_dir(project_path)
     _resolve_within(root, scene_path)
