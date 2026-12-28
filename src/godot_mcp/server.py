@@ -6,6 +6,7 @@ or the Codex CLI. See README.md for client configuration examples.
 
 from __future__ import annotations
 
+import base64
 import os
 import json
 import re
@@ -13,9 +14,17 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
+from pydantic import BaseModel, ConfigDict, Field
+
+from godot_mcp.bridge import (
+    BRIDGE_SCRIPT,
+    GameBridge,
+    needs_virtual_display,
+    start_virtual_display,
+)
 
 mcp = FastMCP("godot-mcp")
 
@@ -54,6 +63,8 @@ _process_lock = threading.Lock()
 _process: Optional[subprocess.Popen] = None
 _output_lines: list[str] = []
 _output_thread: Optional[threading.Thread] = None
+_bridge: Optional[GameBridge] = None
+_display: Optional[subprocess.Popen] = None
 
 
 def _pump_output(pipe) -> None:
@@ -115,6 +126,7 @@ def _run_operation(operation: str, project_path: str, params: dict) -> str:
             operation,
             json.dumps(params),
         ],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=60,
@@ -186,7 +198,13 @@ def launch_editor(project_path: str) -> str:
     root = _resolve_project_dir(project_path)
     if not exe:
         raise ValueError("Godot executable not found. Set GODOT_MCP_GODOT_PATH or GODOT_PATH.")
-    subprocess.Popen([exe, "-e", "--path", str(root)])
+    # The editor must not write to stdout, which carries the MCP protocol.
+    subprocess.Popen(
+        [exe, "-e", "--path", str(root)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
     return f"Godot editor launched for project {root}"
 
 
@@ -246,14 +264,34 @@ def get_scene_tree(project_path: str, scene_path: str) -> str:
     return "\n".join(lines) if lines else "(no nodes found)"
 
 
+def _start_display() -> str:
+    global _display
+    _display, name = start_virtual_display()
+    return name
+
+
+def _release_run() -> None:
+    """Close what the last run used besides the Godot process itself."""
+    global _bridge, _display
+    if _bridge is not None:
+        _bridge.close()
+        _bridge = None
+    if _display is not None:
+        _display.terminate()
+        _display.wait()
+        _display = None
+
+
 @mcp.tool()
 def run_project(project_path: str, scene_path: Optional[str] = None, headless: bool = True) -> str:
     """Launch the Godot project (optionally a specific scene) as a background process.
 
     Only one run can be active at a time; call stop_project first to restart.
-    Use get_debug_output to read captured stdout/stderr.
+    Use get_debug_output to read captured stdout/stderr. Pass headless=False to
+    play the game with take_screenshot and send_input; on a Linux machine without
+    a display it is drawn on a virtual one.
     """
-    global _process, _output_thread
+    global _process, _output_thread, _bridge
     exe = find_godot_executable()
     if not exe:
         raise ValueError(
@@ -266,20 +304,34 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
             raise ValueError("A project is already running. Call stop_project first.")
         _output_lines.clear()
 
-    args = [exe, "--path", str(root)]
+    _release_run()
+
+    args = [exe, "--path", str(root), "--script", str(BRIDGE_SCRIPT)]
     if headless:
         args.append("--headless")
     if scene_path:
         scene_file = _resolve_within(root, scene_path)
         args.append(str(scene_file))
 
-    proc = subprocess.Popen(
-        args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
+    _bridge = GameBridge()
+    try:
+        env = {**os.environ, **_bridge.environment}
+        if not headless and needs_virtual_display():
+            env["DISPLAY"] = _start_display()
+        proc = subprocess.Popen(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+    except BaseException:
+        _release_run()
+        raise
     with _process_lock:
         _process = proc
     thread = threading.Thread(target=_pump_output, args=(proc.stdout,), daemon=True)
@@ -295,12 +347,15 @@ def stop_project() -> str:
     with _process_lock:
         proc = _process
     if proc is None or proc.poll() is not None:
+        _release_run()
         return "No running project."
     proc.terminate()
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         proc.kill()
+        proc.wait()
+    _release_run()
     return f"Stopped process (pid={proc.pid})"
 
 
@@ -312,6 +367,77 @@ def get_debug_output(clear: bool = False) -> str:
         if clear:
             _output_lines.clear()
     return output or "(no output captured)"
+
+
+class InputStep(BaseModel):
+    """Everything in one step is pressed together, held, then released."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    actions: list[str] = Field(default=[], description="Input map actions, e.g. ['jump'].")
+    keys: list[str] = Field(
+        default=[],
+        description="Keys by Godot name, e.g. ['W', 'Shift']. Use these when the game "
+        "reads keys directly instead of through actions.",
+    )
+    mouse: Optional[tuple[float, float]] = Field(
+        default=None, description="Move the mouse to this pixel in the last screenshot."
+    )
+    button: Optional[Literal["left", "right", "middle", "wheel_up", "wheel_down"]] = Field(
+        default=None, description="Mouse button to press, at `mouse` if that is given."
+    )
+    look: Optional[tuple[float, float]] = Field(
+        default=None,
+        description="Move the mouse by this many pixels, e.g. to turn a first-person camera.",
+    )
+    text: str = Field(default="", description="Text to type into the focused field.")
+    seconds: float = Field(default=0.1, ge=0, le=30, description="How long to hold, or to wait.")
+
+
+def _ask_game(message: dict, timeout: float) -> dict:
+    with _process_lock:
+        proc = _process
+    if proc is None or proc.poll() is not None or _bridge is None:
+        raise ValueError("No running project. Call run_project first.")
+    return _bridge.request(proc, message, timeout)
+
+
+def _screenshot(max_width: int) -> list:
+    shot = _ask_game({"command": "screenshot", "maxWidth": max_width}, timeout=30)
+    note = f"{shot['width']}x{shot['height']} pixels."
+    if shot["mouseCaptured"]:
+        note += " The game has captured the mouse: use look to turn, not mouse."
+    return [Image(data=base64.b64decode(shot["png"]), format="png"), note]
+
+
+@mcp.tool(structured_output=False)
+def take_screenshot(max_width: int = Field(default=1280, ge=16, le=4096)) -> list:
+    """Return what the running game shows right now, scaled down to max_width.
+
+    Needs a game started with run_project(headless=False). Pixel positions in the
+    image can be passed to send_input as `mouse`.
+    """
+    return _screenshot(max_width)
+
+
+@mcp.tool(structured_output=False)
+def send_input(steps: list[InputStep], screenshot: bool = False) -> list:
+    """Play the running game: press keys, actions and mouse buttons, or wait.
+
+    Steps run in order, in real time, and everything is released after its step.
+    Example, run forward for 2 seconds and then click a button:
+    [{"keys": ["W", "Shift"], "seconds": 2}, {"mouse": [640, 360], "button": "left"}]
+    Set screenshot=True to also get an image taken right after the last step.
+    """
+    total = sum(step.seconds for step in steps)
+    if total > 60:
+        raise ValueError("Steps may last 60 seconds in total. Split them over several calls.")
+    _ask_game(
+        {"command": "input", "steps": [step.model_dump(exclude_defaults=True) for step in steps]},
+        timeout=total + 30,
+    )
+    done = f"Played {len(steps)} step(s) over {total:g} seconds."
+    return [done, *_screenshot(1280)] if screenshot else [done]
 
 
 @mcp.tool()
@@ -328,13 +454,36 @@ def create_scene(project_path: str, scene_path: str, root_node_type: str = "Node
 @mcp.tool()
 def add_node(project_path: str, scene_path: str, node_type: str, node_name: str,
              parent_node_path: str = "root", properties: Optional[dict] = None) -> str:
-    """Add a built-in Godot node to an existing scene."""
+    """Add a built-in Godot node to an existing scene.
+
+    properties takes the same values as edit_node.
+    """
     root = _resolve_project_dir(project_path)
     _validate_class_name(node_type)
     _resolve_within(root, scene_path)
     return _run_operation("add_node", project_path, {
         "scenePath": scene_path, "nodeType": node_type, "nodeName": node_name,
         "parentNodePath": parent_node_path, "properties": properties or {},
+    })
+
+
+@mcp.tool()
+def edit_node(project_path: str, scene_path: str, node_path: str, properties: dict) -> str:
+    """Change properties of a node that already exists in a scene, and save the scene.
+
+    node_path is relative to the scene root, e.g. "Player/Camera3D"; "root" is the
+    root itself. Values: numbers, booleans and strings as they are; vectors as
+    [x, y, z]; colors as "#ff8800" or [r, g, b, a]; resources as "res://..." paths;
+    any other type as Godot text, e.g. "Rect2(0, 0, 10, 10)". Use ":" to reach
+    inside a value or an embedded resource: "position:y", "mesh:size". Set "name"
+    to rename the node. If any property is invalid, nothing is saved.
+    """
+    root = _resolve_project_dir(project_path)
+    _resolve_within(root, scene_path)
+    if not properties:
+        raise ValueError("properties is empty")
+    return _run_operation("edit_node", project_path, {
+        "scenePath": scene_path, "nodePath": node_path, "properties": properties,
     })
 
 

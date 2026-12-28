@@ -5,7 +5,7 @@ description = "MCP server for inspecting, editing, and running Godot projects"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "mcp[cli]<2",
+    "mcp[cli]>=1.10,<2",
 ]
 
 [project.scripts]
@@ -17,3 +17,9 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/godot_mcp"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -19,9 +19,12 @@ projects.
 | `run_project` | Launch the project (optionally headless) as a background process. |
 | `stop_project` | Terminate the running project process. |
 | `get_debug_output` | Read captured stdout/stderr from the running process. |
+| `take_screenshot` | Return an image of what the running game shows. |
+| `send_input` | Press keys, actions and mouse buttons in the running game, or type text. |
 | `launch_editor` | Launch the Godot editor for a project. |
 | `create_scene` | Create a scene with a built-in Godot root node. |
 | `add_node` | Add a built-in node to an existing scene. |
+| `edit_node` | Change properties of a node that already exists in a scene. |
 | `load_sprite` | Set a texture on a sprite-compatible node. |
 | `export_mesh_library` | Export scene meshes as a `MeshLibrary`. |
 | `save_scene` | Save a scene, optionally to a new path. |
@@ -132,6 +135,42 @@ GODOT_MCP_GODOT_PATH = "/absolute/path/to/godot(.exe)"
 ```
 
 Then restart Codex; the `godot-mcp` tools will show up automatically.
+
+## Playing the game
+
+Start the game with `run_project(headless=False)`, then look at it with
+`take_screenshot` and play it with `send_input`:
+
+```json
+{
+  "steps": [
+    {"mouse": [576, 306], "button": "left"},
+    {"seconds": 2},
+    {"look": [200, 0]},
+    {"keys": ["W", "Shift"], "seconds": 1.5}
+  ],
+  "screenshot": true
+}
+```
+
+Steps run in order and in real time. Everything in a step is held together for
+its `seconds`, then released. `mouse` positions are pixels in the last
+screenshot. The project needs no plugin or changes.
+
+- On Linux without a display, the game is drawn on a virtual one. This needs
+  Xvfb (`apt install xvfb`).
+- The game connects to the server on a localhost port, protected by a random
+  token. It quits when the server does.
+- `run_project` starts Godot with its own main loop script. A project that sets
+  its own `application/run/main_loop_type` runs without that class.
+
+## Tests
+
+```bash
+uv run pytest
+```
+
+The tests that need Godot, or a display or Xvfb, are skipped when it is missing.
 
 ## Notes
 

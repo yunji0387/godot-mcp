@@ -1,0 +1,33 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: 4.7.2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Godot, Xvfb and uv
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          editor="Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          mkdir -p "$RUNNER_TEMP/godot" && cd "$RUNNER_TEMP/godot"
+          curl -sSfL --retry 3 -O "$base/SHA512-SUMS.txt" -O "$base/$editor.zip"
+          sha512sum -c --ignore-missing SHA512-SUMS.txt
+          unzip -q "$editor.zip"
+          echo "GODOT_MCP_GODOT_PATH=$PWD/$editor" >> "$GITHUB_ENV"
+          sudo apt-get update -q && sudo apt-get install -yq xvfb libgl1-mesa-dri
+          pipx install uv
+
+      - run: uv run pytest
