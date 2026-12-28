@@ -6,6 +6,7 @@ or the Codex CLI. See README.md for client configuration examples.
 
 from __future__ import annotations
 
+import base64
 import os
 import json
 import re
@@ -13,9 +14,12 @@ import shutil
 import subprocess
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import Annotated, Literal, Optional
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import FastMCP, Image
+from pydantic import BaseModel, Field, model_validator
+
+from godot_mcp.bridge import GameBridge
 
 mcp = FastMCP("godot-mcp")
 
@@ -33,6 +37,7 @@ _CANDIDATE_NAMES = [
 ]
 
 _OPERATIONS_SCRIPT = Path(__file__).with_name("scripts") / "godot_operations.gd"
+_BRIDGE_SCRIPT = Path(__file__).with_name("scripts") / "game_bridge.gd"
 
 
 def find_godot_executable() -> Optional[str]:
@@ -54,6 +59,7 @@ _process_lock = threading.Lock()
 _process: Optional[subprocess.Popen] = None
 _output_lines: list[str] = []
 _output_thread: Optional[threading.Thread] = None
+_bridge: Optional[GameBridge] = None
 
 
 def _pump_output(pipe) -> None:
@@ -247,13 +253,17 @@ def get_scene_tree(project_path: str, scene_path: str) -> str:
 
 
 @mcp.tool()
-def run_project(project_path: str, scene_path: Optional[str] = None, headless: bool = True) -> str:
+def run_project(project_path: str, scene_path: Optional[str] = None, headless: bool = True,
+                bridge: bool = True) -> str:
     """Launch the Godot project (optionally a specific scene) as a background process.
 
     Only one run can be active at a time; call stop_project first to restart.
     Use get_debug_output to read captured stdout/stderr.
+
+    Set headless=False to open a window, which take_screenshot needs. send_input works
+    either way. bridge=False starts the game exactly as Godot would, without those two tools.
     """
-    global _process, _output_thread
+    global _process, _output_thread, _bridge
     exe = find_godot_executable()
     if not exe:
         raise ValueError(
@@ -269,31 +279,159 @@ def run_project(project_path: str, scene_path: Optional[str] = None, headless: b
     args = [exe, "--path", str(root)]
     if headless:
         args.append("--headless")
-    if scene_path:
-        scene_file = _resolve_within(root, scene_path)
+    scene_file = _resolve_within(root, scene_path) if scene_path else None
+
+    note = ""
+    if bridge and _uses_custom_main_loop(root):
+        # The bridge is a main loop itself, so it can't run next to the project's own.
+        bridge = False
+        note = (" The project sets its own main_loop_type, so take_screenshot and "
+                "send_input are not available.")
+    env = os.environ.copy()
+    new_bridge = None
+    if bridge:
+        new_bridge = GameBridge()
+        env.update(new_bridge.environment)
+        env["GODOT_MCP_SCENE"] = (
+            f"res://{scene_file.relative_to(root).as_posix()}" if scene_file else ""
+        )
+        args += ["--script", str(_BRIDGE_SCRIPT)]
+    elif scene_file:
         args.append(str(scene_file))
 
-    proc = subprocess.Popen(
-        args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    )
+    try:
+        proc = subprocess.Popen(
+            args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+    except OSError:
+        if new_bridge:
+            new_bridge.close()
+        raise
     with _process_lock:
         _process = proc
+        old_bridge, _bridge = _bridge, new_bridge
+    if old_bridge:
+        old_bridge.close()
     thread = threading.Thread(target=_pump_output, args=(proc.stdout,), daemon=True)
     thread.start()
     _output_thread = thread
-    return f"Started Godot (pid={proc.pid}) for project {root}"
+    return f"Started Godot (pid={proc.pid}) for project {root}.{note}"
+
+
+def _uses_custom_main_loop(root: Path) -> bool:
+    text = (root / "project.godot").read_text(encoding="utf-8")
+    match = re.search(r'^run/main_loop_type="([^"]*)"', text, re.MULTILINE)
+    return match is not None and match.group(1) not in ("", "SceneTree")
+
+
+def _ask_game(command: str, timeout: float, **params) -> dict:
+    with _process_lock:
+        proc, bridge = _process, _bridge
+    if proc is None or proc.poll() is not None:
+        raise ValueError(
+            "No running project. Call run_project first; if it was running, "
+            "get_debug_output shows why it stopped."
+        )
+    if bridge is None:
+        raise ValueError("The project was started without the bridge. Restart it with run_project.")
+    return bridge.request(command, params, timeout, is_running=lambda: proc.poll() is None)
+
+
+@mcp.tool()
+def take_screenshot(max_width: int = 1280) -> Image:
+    """Return an image of what the running game is showing.
+
+    Needs run_project(headless=False). Larger windows are scaled down to max_width; use 0
+    to keep the full size. Positions in send_input are pixels in the latest screenshot.
+    """
+    reply = _ask_game("screenshot", timeout=30, max_width=max_width)
+    return Image(data=base64.b64decode(reply["png"]), format="png")
+
+
+_MAX_INPUT_SECONDS = 60
+
+Point = Annotated[list[float], Field(min_length=2, max_length=2)]
+
+
+class InputStep(BaseModel):
+    """One step of player input."""
+
+    model_config = {"extra": "forbid"}
+
+    type: Literal["key", "action", "mouse_button", "mouse_move", "wait"]
+    keys: list[str] = Field(
+        default=[],
+        description="key: Godot key names held together, e.g. ['W', 'Shift'], ['Escape'], ['Space'].",
+    )
+    action: Optional[str] = Field(
+        default=None, description="action: a name from the project's input map, e.g. 'jump'.")
+    strength: float = Field(default=1.0, ge=0, le=1, description="action: how far it is pressed.")
+    button: Literal["left", "right", "middle", "wheel_up", "wheel_down"] = "left"
+    position: Optional[Point] = Field(
+        default=None,
+        description="mouse_button, mouse_move: [x, y] in pixels of the latest screenshot, or "
+                    "of the project's viewport size when headless.")
+    relative: Optional[Point] = Field(
+        default=None,
+        description="mouse_move: [dx, dy] to move by. Turns the camera when the mouse is captured.")
+    state: Literal["tap", "press", "release"] = Field(
+        default="tap",
+        description="key, action, mouse_button: 'tap' presses and releases; 'press' keeps it "
+                    "held, also after this call, until a 'release'.")
+    duration: float = Field(
+        default=0.1, ge=0, le=_MAX_INPUT_SECONDS,
+        description="Seconds to hold a tap, to wait, or to spread a relative mouse move over.")
+
+    @model_validator(mode="after")
+    def _check_required(self) -> InputStep:
+        if self.type == "key" and not self.keys:
+            raise ValueError("a key step needs keys")
+        if self.type == "action" and not self.action:
+            raise ValueError("an action step needs action")
+        if self.type == "mouse_move" and self.position is None and self.relative is None:
+            raise ValueError("a mouse_move step needs position or relative")
+        return self
+
+
+@mcp.tool()
+def send_input(steps: list[InputStep]) -> str:
+    """Play keyboard, mouse, and input-map actions into the running game, one step after another.
+
+    Returns when the last step has finished. For example, to run forward for two seconds,
+    jump, and click a button:
+    [{"type": "key", "keys": ["W", "Shift"], "duration": 2},
+     {"type": "action", "action": "jump"},
+     {"type": "mouse_button", "position": [576, 320]}]
+
+    An action step only reaches code that checks input-map actions. If the game reads keys
+    directly (is_physical_key_pressed, InputEventKey), use key steps. Mouse steps arrive as
+    input events; the real pointer doesn't move, so code that polls get_mouse_position in a
+    windowed game won't see them.
+    """
+    if not steps:
+        raise ValueError("steps is empty")
+    total = sum(step.duration for step in steps)
+    if total > _MAX_INPUT_SECONDS:
+        raise ValueError(
+            f"The steps take {total:g}s; one call can take at most {_MAX_INPUT_SECONDS}s.")
+    _ask_game("input", timeout=total + 30, steps=[step.model_dump() for step in steps])
+    return f"Played {len(steps)} step{'s' if len(steps) != 1 else ''}."
 
 
 @mcp.tool()
 def stop_project() -> str:
     """Terminate the currently running Godot project process, if any."""
-    global _process
+    global _bridge
     with _process_lock:
         proc = _process
+        old_bridge, _bridge = _bridge, None
+    if old_bridge:
+        old_bridge.close()
     if proc is None or proc.poll() is not None:
         return "No running project."
     proc.terminate()
@@ -328,13 +466,35 @@ def create_scene(project_path: str, scene_path: str, root_node_type: str = "Node
 @mcp.tool()
 def add_node(project_path: str, scene_path: str, node_type: str, node_name: str,
              parent_node_path: str = "root", properties: Optional[dict] = None) -> str:
-    """Add a built-in Godot node to an existing scene."""
+    """Add a built-in Godot node to an existing scene.
+
+    properties takes the same values as edit_node.
+    """
     root = _resolve_project_dir(project_path)
     _validate_class_name(node_type)
     _resolve_within(root, scene_path)
     return _run_operation("add_node", project_path, {
         "scenePath": scene_path, "nodeType": node_type, "nodeName": node_name,
         "parentNodePath": parent_node_path, "properties": properties or {},
+    })
+
+
+@mcp.tool()
+def edit_node(project_path: str, scene_path: str, node_path: str, properties: dict) -> str:
+    """Change properties of a node that already exists in a scene, and save the scene.
+
+    node_path is relative to the scene's root node, e.g. "Player/Camera3D"; "root" is the
+    root itself. Values are converted to each property's type: [1, 2, 3] for a Vector3,
+    "#ff8800" for a Color, "res://icon.svg" for a resource, or Godot's own notation such as
+    "Transform3D(...)". "mesh:size" changes a resource stored inside the scene. If any
+    property can't be set, nothing is saved. Returns the old and new values.
+    """
+    root = _resolve_project_dir(project_path)
+    _resolve_within(root, scene_path)
+    if not properties:
+        raise ValueError("properties is empty")
+    return _run_operation("edit_node", project_path, {
+        "scenePath": scene_path, "nodePath": node_path, "properties": properties,
     })
 
 

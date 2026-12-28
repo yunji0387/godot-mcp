@@ -17,11 +17,14 @@ projects.
 | `write_script` | Create/overwrite a GDScript file. |
 | `get_scene_tree` | Parse a `.tscn` file and print its node hierarchy. |
 | `run_project` | Launch the project (optionally headless) as a background process. |
+| `take_screenshot` | Return an image of what the running game is showing. |
+| `send_input` | Play keyboard, mouse, and input-map actions into the running game. |
 | `stop_project` | Terminate the running project process. |
 | `get_debug_output` | Read captured stdout/stderr from the running process. |
 | `launch_editor` | Launch the Godot editor for a project. |
 | `create_scene` | Create a scene with a built-in Godot root node. |
 | `add_node` | Add a built-in node to an existing scene. |
+| `edit_node` | Change properties of a node that already exists in a scene. |
 | `load_sprite` | Set a texture on a sprite-compatible node. |
 | `export_mesh_library` | Export scene meshes as a `MeshLibrary`. |
 | `save_scene` | Save a scene, optionally to a new path. |
@@ -133,7 +136,50 @@ GODOT_MCP_GODOT_PATH = "/absolute/path/to/godot(.exe)"
 
 Then restart Codex; the `godot-mcp` tools will show up automatically.
 
+## Seeing and playing the game
+
+`take_screenshot` and `send_input` work on the game started by `run_project`:
+
+1. `run_project(project_path, headless=False)` opens the game in a window.
+   Screenshots need the window; `send_input` also works headless.
+2. `take_screenshot()` shows the current frame.
+3. `send_input(steps)` plays steps in order and returns when they are done:
+
+   ```json
+   [
+     {"type": "mouse_button", "position": [576, 300]},
+     {"type": "wait", "duration": 2},
+     {"type": "key", "keys": ["W", "Shift"], "duration": 3},
+     {"type": "mouse_move", "relative": [400, 0], "duration": 0.5},
+     {"type": "action", "action": "jump"}
+   ]
+   ```
+
+   Positions are pixels in the latest screenshot, or in the project's viewport
+   size when headless. The real mouse pointer doesn't move, so code that polls
+   `get_mouse_position()` in a windowed game won't notice mouse steps. An `action` step only reaches
+   code that checks input-map actions; use `key` for code that reads keys directly.
+
+Nothing is added to your project. `run_project` starts Godot with a bundled
+script (`scripts/game_bridge.gd`) as the main loop, which connects back to this
+server on localhost and opens your scene. Projects that set their own
+`main_loop_type` run without it, and `bridge=False` turns it off.
+
+On a Linux machine without a display, start the server under `xvfb-run -a` to
+take screenshots.
+
+## Tests
+
+```powershell
+uv run pytest
+```
+
+Tests that need Godot or a display are skipped when there is none.
+
 ## Notes
+
+- The first time a tool saves a hand-written scene, Godot rewrites the file in
+  its own format, so expect a larger diff than the change itself.
 
 - `run_project` supports only one active process at a time; call
   `stop_project` before starting another.
