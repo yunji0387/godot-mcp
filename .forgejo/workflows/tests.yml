@@ -1,5 +1,6 @@
 # The Forgejo copy of .github/workflows/tests.yml. Forgejo ignores
 # .github/workflows while this folder exists.
+# The runner has no Docker on purpose, so `container:` and `services:` do not work.
 name: Tests
 
 on:
