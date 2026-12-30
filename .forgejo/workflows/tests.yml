@@ -1,0 +1,37 @@
+# The Forgejo copy of .github/workflows/tests.yml. Forgejo ignores
+# .github/workflows while this folder exists.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # sync.yml starts this for changes it brings over from GitHub.
+  workflow_dispatch:
+
+env:
+  GODOT_VERSION: 4.7.2
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v7
+
+      # The job runs as root in a Debian image, so no sudo.
+      - name: Install Godot, Xvfb and uv
+        shell: bash
+        run: |
+          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
+          editor="Godot_v${GODOT_VERSION}-stable_linux.x86_64"
+          mkdir -p ~/godot && cd ~/godot
+          curl -sSfL --retry 3 -O "$base/SHA512-SUMS.txt" -O "$base/$editor.zip"
+          sha512sum -c --ignore-missing SHA512-SUMS.txt
+          unzip -q "$editor.zip"
+          echo "GODOT_MCP_GODOT_PATH=$PWD/$editor" >> "$GITHUB_ENV"
+          apt-get update -q && apt-get install -yq --no-install-recommends xvfb xauth libgl1-mesa-dri libgl1 libxcursor1 libxinerama1 libxrandr2 libxi6 pipx
+          pipx install uv
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - run: uv run pytest

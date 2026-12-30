@@ -176,6 +176,13 @@ uv run pytest
 
 Tests that need Godot, or a display or Xvfb, are skipped when there is none.
 
+The code lives on both [Forgejo](https://git.area87.uk/yunji0387/godot-mcp) and
+[GitHub](https://github.com/yunji0387/godot-mcp), and both run the tests on
+every pull request and every change to `main`. The `Sync with GitHub` workflow
+on Forgejo brings a change to `main` on either side to the other within about
+five minutes. If both sides get different commits at the same time, it fails
+until someone merges the two by hand and pushes.
+
 ## Notes
 
 - The first time a tool saves a hand-written scene, Godot rewrites the file in

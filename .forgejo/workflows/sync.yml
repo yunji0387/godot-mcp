@@ -1,0 +1,57 @@
+# Keeps main the same on Forgejo and GitHub, whichever side it changed on.
+# It only ever fast-forwards. If both sides got different commits, it fails and
+# changes nothing: merge the two by hand and push the result to either side.
+#
+# Needs the Actions secret SYNC_GITHUB_TOKEN: a fine-grained GitHub token for
+# this repository only, with write access to Contents and Workflows.
+name: Sync with GitHub
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Sync main
+        env:
+          FORGEJO_REPO: ${{ github.server_url }}/${{ github.repository }}
+          FORGEJO_API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          FORGEJO_TOKEN: ${{ github.token }}
+          GITHUB_REPO: https://github.com/yunji0387/godot-mcp
+          SYNC_TOKEN: ${{ secrets.SYNC_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ -n "$SYNC_TOKEN" ] || { echo "::error::The secret SYNC_GITHUB_TOKEN is not set"; exit 1; }
+          git init -q --bare sync.git && cd sync.git
+          basic() { printf 'Authorization: Basic %s' "$(printf 'x-access-token:%s' "$1" | base64 -w0)"; }
+          git config "http.$FORGEJO_REPO.extraHeader" "$(basic "$FORGEJO_TOKEN")"
+          git config "http.$GITHUB_REPO.extraHeader" "$(basic "$SYNC_TOKEN")"
+          git fetch -q "$FORGEJO_REPO" main:refs/heads/forgejo
+          git fetch -q "$GITHUB_REPO" main:refs/heads/github
+          forgejo=$(git rev-parse forgejo) github=$(git rev-parse github)
+          if [ "$forgejo" = "$github" ]; then
+            echo "Both are at $forgejo"
+          elif git merge-base --is-ancestor github forgejo; then
+            git push "$GITHUB_REPO" forgejo:refs/heads/main
+            echo "GitHub: $github -> $forgejo"
+          elif git merge-base --is-ancestor forgejo github; then
+            git push "$FORGEJO_REPO" github:refs/heads/main
+            echo "Forgejo: $forgejo -> $github"
+            # A push made with the automatic token starts no workflow, so ask for the tests.
+            curl -fsS -X POST -H "Authorization: token $FORGEJO_TOKEN" -H 'Content-Type: application/json' \
+              -d '{"ref":"main"}' "$FORGEJO_API/actions/workflows/tests.yml/dispatches"
+          else
+            echo "::error::main differs: Forgejo $forgejo, GitHub $github. Merge them by hand."
+            exit 1
+          fi
