@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from conftest import needs_godot
+from conftest import MAIN_SCENE, needs_godot
 
 from godot_mcp import server
 
@@ -100,3 +100,9 @@ def test_editing_does_not_start_the_game(project):
 def test_add_node_converts_properties(project):
     server.add_node(str(project), "main.tscn", "Node2D", "Spawn", "Enemy", {"position": [3, 4]})
     assert "position = Vector2(3, 4)" in scene_text(project)
+
+
+def test_scene_tree_shows_levels_and_instances(project):
+    (project / "deep.tscn").write_text(MAIN_SCENE + '[node name="Hat" type="Node2D" parent="Shape" groups=["hats"]]\n')
+    assert server.get_scene_tree(str(project), "deep.tscn").splitlines() == [
+        "Main [Node2D]", "  Button [Button]", "  Shape [CollisionShape2D]", "  Enemy [res://enemy.tscn]", "    Hat [Node2D]"]

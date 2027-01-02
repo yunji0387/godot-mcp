@@ -1,4 +1,8 @@
+import asyncio
+import json
 import struct
+import subprocess
+import sys
 
 import pytest
 from conftest import needs_display, needs_godot
@@ -124,3 +128,76 @@ window/stretch/aspect="keep"
     output = play({"type": "mouse_button", "position": [320 * scale, 235 * scale]})
     assert "button clicked" in output
     assert "button clicked" not in play({"type": "mouse_button", "position": [280 * scale, 235 * scale]})
+
+
+def answers(*steps):
+    return server.send_input([InputStep(**step) for step in steps])
+
+
+def test_code_looks_at_and_changes_the_game(project):
+    server.run_project(str(project))
+    assert answers(
+        {"type": "code", "code": "scene.lives = 4\nfor i in 2:\n    scene.lives += i"},
+        {"type": "code", "code": "return [scene.lives, tree.paused]"},
+        {"type": "code", "code": "\tawait tree.process_frame\n\treturn Globals.speed"},
+    ) == ["Played 3 steps.", "Step 1: <null>", "Step 2: [5, false]", "Step 3: 5.0"]
+
+
+def test_mistakes_in_code_are_explained(project):
+    server.run_project(str(project))
+    with pytest.raises(RuntimeError, match=r"(?s)Step 2: the code does not compile.*No input.*nowhere"):
+        answers({"type": "action", "action": "jump"}, {"type": "code", "code": "return nowhere"})
+    assert "jumped" not in server.get_debug_output()
+    answer = answers({"type": "code", "code": "scene.get_node('Nobody').show()"}, {"type": "wait"})
+    assert answer[:2] == ["Played 2 steps.", "Step 1: <null>"]
+    assert "Errors in the game" in answer[2] and "Nobody" in answer[2]
+
+
+def test_output_can_be_limited(project):
+    server.run_project(str(project))
+    answers({"type": "code", "code": "for i in 300: print('line ', i)\nprinterr('ERROR: made up')"}, {"type": "wait"})
+    output = server.get_debug_output(max_lines=5).splitlines()
+    assert "earlier lines left out" in output[0] and len(output) == 6
+    assert server.get_debug_output(errors_only=True) == "ERROR: made up"
+    assert len(server.get_debug_output(max_lines=0).splitlines()) > 300
+
+
+def test_import_reports_scripts_that_do_not_compile(project):
+    assert server.import_project(str(project)) == "Imported without errors."
+    (project / "broken.gd").write_text("class_name Broken\nfunc _ready(): return nowhere\n")
+    assert "broken.gd" in server.import_project(str(project))
+
+
+@needs_display
+def test_pictures_between_steps(project, tmp_path):
+    saved = tmp_path / "shots" / "after.png"
+    server.run_project(str(project), headless=False, draw="screenshots")
+    answer = answers({"type": "screenshot", "max_width": 200},
+                     {"type": "code", "code": "scene.get_node('Button').size = Vector2(300, 200)"},
+                     {"type": "screenshot", "save_path": str(saved)})
+    assert image_size(answer[2]) == (200, 150)
+    assert answer[-1] == f"Step 3: saved {saved}"
+    picture = server.take_screenshot(save_path=str(tmp_path / "again.png"))
+    assert picture.data == saved.read_bytes() == (tmp_path / "again.png").read_bytes()
+    # Nothing is drawn in between.
+    drawn = {"type": "code", "code": "return Engine.get_frames_drawn()"}
+    counts = answers(drawn, {"type": "wait", "duration": 0.3}, drawn)
+    assert counts[1].split(": ")[1] == counts[2].split(": ")[1]
+
+
+@needs_display
+def test_play_from_a_terminal(project, tmp_path):
+    def play_steps(*steps):
+        return subprocess.run([sys.executable, "-m", "godot_mcp.play", str(project), "-", "--pictures", str(tmp_path / "shots")],
+                              input=json.dumps(steps), capture_output=True, text=True, timeout=60)
+    done = play_steps({"type": "code", "code": "return scene.lives"}, {"type": "screenshot"})
+    assert done.returncode == 0, done.stderr
+    assert "Step 1: 7" in done.stdout and (tmp_path / "shots" / "step-2.png").is_file()
+    assert play_steps({"type": "code", "code": "scene.get_node('Nobody').show()"}).returncode == 1
+
+
+def test_answers_over_mcp_are_sent_once(project):
+    server.run_project(str(project))
+    answer = asyncio.run(server.mcp.call_tool("send_input", {"steps": [{"type": "code", "code": "return scene.lives"}]}))
+    assert [part.text for part in answer] == ["Played 1 step.", "Step 1: 7"]
+    assert not any(tool.outputSchema for tool in asyncio.run(server.mcp.list_tools()))

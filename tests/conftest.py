@@ -111,5 +111,7 @@ def project(tmp_path):
     }
     for name, content in files.items():
         (tmp_path / name).write_text(content, encoding="utf-8")
+    # As if it had been opened before. Otherwise run_project imports it, which takes some seconds.
+    (tmp_path / ".godot").mkdir()
     yield tmp_path
     server.stop_project()

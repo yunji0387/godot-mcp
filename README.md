@@ -16,9 +16,10 @@ projects.
 | `read_script` | Read a GDScript file's contents. |
 | `write_script` | Create/overwrite a GDScript file. |
 | `get_scene_tree` | Parse a `.tscn` file and print its node hierarchy. |
+| `import_project` | Import new files and check that all scripts compile. |
 | `run_project` | Launch the project (optionally headless) as a background process. |
 | `take_screenshot` | Return an image of what the running game is showing. |
-| `send_input` | Play keyboard, mouse, and input-map actions into the running game. |
+| `send_input` | Play keyboard, mouse, and input-map actions into the running game, with screenshots and code in between. |
 | `stop_project` | Terminate the running project process. |
 | `get_debug_output` | Read captured stdout/stderr from the running process. |
 | `launch_editor` | Launch the Godot editor for a project. |
@@ -159,6 +160,36 @@ Then restart Codex; the `godot-mcp` tools will show up automatically.
    size when headless. The real mouse pointer doesn't move, so code that polls
    `get_mouse_position()` in a windowed game won't notice mouse steps. An `action` step only reaches
    code that checks input-map actions; use `key` for code that reads keys directly.
+
+A `code` step runs GDScript inside the game, and a `screenshot` step takes a
+picture, so one call can set something up, play, look and check:
+
+```json
+[
+  {"type": "code", "code": "scene.get_node('Player').position = Vector3(10, 0, 5)"},
+  {"type": "key", "keys": ["W", "Shift"], "duration": 2},
+  {"type": "screenshot"},
+  {"type": "code", "code": "return scene.get_node('Player').position"}
+]
+```
+
+The answer has the returned values, the pictures, and the errors that the game
+printed meanwhile. `scene` is the current scene and `tree` the `SceneTree`.
+Screenshots can go to a file with `save_path` instead.
+
+Without a graphics card, drawing every frame can slow the game down so much that
+it plays differently. `run_project(..., draw="screenshots")` draws only when a
+picture is taken.
+
+The same works from a terminal, without an MCP client. It starts the game, plays
+the steps, prints the results and stops the game. The exit code is 1 after an error:
+
+```bash
+uv run python -m godot_mcp.play /path/to/project steps.json --pictures shots
+```
+
+`code` steps can do whatever the game can, with your user's permissions, so only
+play steps that you would run yourself.
 
 Nothing is added to your project. `run_project` starts Godot with a bundled
 script (`scripts/game_bridge.gd`) as the main loop, which connects back to this

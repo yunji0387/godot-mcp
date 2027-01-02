@@ -37,6 +37,7 @@ func run_operation() -> void:
         "save_scene": ok = save_scene(parsed)
         "get_uid": ok = get_uid(parsed)
         "resave_resources": ok = resave_resources(parsed)
+        "check_scripts": ok = check_scripts()
         _: printerr("Unknown operation: " + operation)
     quit(0 if ok else 1)
 
@@ -330,10 +331,16 @@ func resave_resources(params: Dictionary) -> bool:
     print("Resave operation complete")
     return true
 
+## Godot prints an error for each script that doesn't compile.
+func check_scripts() -> bool:
+    for path in find_files("res://", ".gd"):
+        load(path)
+    return true
+
 func find_files(path: String, extension: String) -> Array[String]:
     var result: Array[String] = []
     var directory := DirAccess.open(path)
-    if directory == null:
+    if directory == null or directory.file_exists(".gdignore"):
         return result
     directory.list_dir_begin()
     var name := directory.get_next()
