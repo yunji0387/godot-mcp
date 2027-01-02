@@ -29,6 +29,8 @@ var _button_mask := 0
 var _mouse := Vector2.ZERO
 # Size of the last image sent; input positions are given in its pixels.
 var _shot_size := Vector2.ZERO
+# Draw only for screenshots, so that the game keeps its speed without a graphics card.
+var _draw_rarely := false
 
 func _initialize() -> void:
     _token = OS.get_environment("GODOT_MCP_TOKEN")
@@ -39,6 +41,9 @@ func _initialize() -> void:
         _peer = null
     if _is_headless():
         _use_project_size()
+    elif OS.get_environment("GODOT_MCP_DRAW") == "screenshots":
+        _draw_rarely = true
+        RenderingServer.render_loop_enabled = false
     # Godot does not open a scene by itself when it is started with --script.
     var scene := OS.get_environment("GODOT_MCP_SCENE")
     if scene.is_empty():
@@ -132,10 +137,17 @@ func _screenshot(max_width: int) -> Dictionary:
     if _is_headless():
         return {"error": "The project is running headless, so nothing is drawn. " +
             "Restart it with run_project(headless=False)."}
+    if _draw_rarely:
+        # Some effects, such as shadows and the sky, need a few frames to appear.
+        RenderingServer.render_loop_enabled = true
+        for i in 4:
+            await process_frame
     # The second frame starts after everything queued so far has been drawn.
     await process_frame
     await process_frame
     var image := root.get_texture().get_image()
+    if _draw_rarely:
+        RenderingServer.render_loop_enabled = false
     if image == null or image.is_empty():
         return {"error": "The game window has no image to capture"}
     if max_width > 0 and image.get_width() > max_width:
@@ -148,14 +160,35 @@ func _screenshot(max_width: int) -> Dictionary:
 
 func _input_steps(steps: Array) -> Dictionary:
     # Check every step first, so that a mistake doesn't leave a half-played sequence.
+    _compiled.clear()
     for index in steps.size():
         var problem := _step_problem(steps[index])
         if problem != "":
             return {"error": "Step %d: %s. No input was sent." % [index + 1, problem]}
-    for step in steps:
-        await _play(step)
+    var results := []
+    for index in steps.size():
+        var step: Dictionary = steps[index]
+        match step["type"]:
+            "code":
+                results.append({"step": index + 1, "value": str(await _run_code(_compiled[step["code"]]))})
+            "screenshot":
+                var shot := await _screenshot(int(step["max_width"]))
+                shot["step"] = index + 1
+                results.append(shot)
+            _:
+                await _play(step)
     await _wait(0.0)
-    return {"ok": true}
+    return {"results": results}
+
+# --- Code ------------------------------------------------------------------
+
+var _compiled := {}
+
+func _run_code(script: GDScript) -> Variant:
+    var runner = script.new()
+    runner.tree = self
+    runner.scene = current_scene
+    return await runner.run()
 
 func _step_problem(step: Dictionary) -> String:
     match step["type"]:
@@ -168,6 +201,15 @@ func _step_problem(step: Dictionary) -> String:
                 var names: Array = InputMap.get_actions().filter(
                     func(action): return not str(action).begins_with("ui_"))
                 return "unknown action '%s'; the project defines %s" % [step["action"], names]
+        "code":
+            var script := GDScript.new()
+            script.source_code = step["code"]
+            if script.reload() != OK:
+                return "the code does not compile"
+            _compiled[step["code"]] = script
+        "screenshot":
+            if _is_headless():
+                return "a screenshot needs run_project(headless=False)"
     return ""
 
 func _play(step: Dictionary) -> void:
